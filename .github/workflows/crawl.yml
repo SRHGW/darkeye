@@ -1,0 +1,38 @@
+name: DarkEye Crawl
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: darkeye-crawl
+  cancel-in-progress: false
+
+jobs:
+  crawl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r darkeye/requirements.txt
+
+      - name: Run DarkEye
+        env:
+          DARKEYE_TURSO_DATABASE_URL: ${{ secrets.DARKEYE_TURSO_DATABASE_URL }}
+          DARKEYE_TURSO_AUTH_TOKEN: ${{ secrets.DARKEYE_TURSO_AUTH_TOKEN }}
+        run: python darkeye/crawler.py
