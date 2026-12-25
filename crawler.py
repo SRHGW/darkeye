@@ -56,7 +56,7 @@ EXCLUDED_TERMS = [
 
 
 # --------------------------------------------------
-# CONNECTIONS
+# DATABASE
 # --------------------------------------------------
 
 def connect_database():
@@ -189,23 +189,20 @@ def collect_tor_taxi():
     for link in soup.find_all("a", href=True):
         href = link["href"]
 
-        heading = ""
-        previous_headings = link.find_all_previous(
+        headings = link.find_all_previous(
             ["h1", "h2", "h3", "h4"],
             limit=1
         )
 
-        if previous_headings:
-            heading = previous_headings[0].get_text(
-                " ", strip=True
-            )
+        heading = (
+            headings[0].get_text(" ", strip=True)
+            if headings else ""
+        )
 
-        parent_text = ""
-
-        if link.parent:
-            parent_text = link.parent.get_text(
-                " ", strip=True
-            )
+        parent_text = (
+            link.parent.get_text(" ", strip=True)
+            if link.parent else ""
+        )
 
         context = (
             heading + " " +
@@ -313,7 +310,12 @@ def extract_page(html):
     text = body.get_text(" ", strip=True)
     text = re.sub(r"\s+", " ", text)
 
-    return title[:500], description[:2000], text[:100000], soup
+    return (
+        title[:500],
+        description[:2000],
+        text[:100000],
+        soup
+    )
 
 
 def content_is_excluded(title, description, body):
@@ -321,11 +323,14 @@ def content_is_excluded(title, description, body):
         title + " " + description + " " + body[:15000]
     ).lower()
 
-    return any(term in content for term in EXCLUDED_TERMS)
+    return any(
+        term in content
+        for term in EXCLUDED_TERMS
+    )
 
 
 # --------------------------------------------------
-# VISIT A PAGE THROUGH TOR
+# PAGE VISIT THROUGH TOR
 # --------------------------------------------------
 
 def visit_page(session, url):
@@ -344,15 +349,18 @@ def visit_page(session, url):
         if status_code in (301, 302, 303, 307, 308):
             location = response.headers.get("Location", "")
             redirected = normalize_url(urljoin(url, location))
+            response.close()
 
-            if redirected:
+            # Only follow redirects on the same onion host.
+            if (
+                redirected
+                and urlparse(redirected).hostname
+                == urlparse(url).hostname
+            ):
                 return {
                     "status": "redirect",
                     "redirect": redirected,
-                    "http_status": status_code,
-                    "elapsed": int(
-                        (time.monotonic() - start) * 1000
-                    )
+                    "http_status": status_code
                 }
 
             return {
@@ -372,7 +380,10 @@ def visit_page(session, url):
             "Content-Type", ""
         ).lower()
 
-        if "text/html" not in content_type and "application/xhtml+xml" not in content_type:
+        if (
+            "text/html" not in content_type
+            and "application/xhtml+xml" not in content_type
+        ):
             response.close()
 
             return {
@@ -396,10 +407,11 @@ def visit_page(session, url):
 
             chunks.append(chunk)
 
+        encoding = response.encoding or "utf-8"
         response.close()
 
         html = b"".join(chunks).decode(
-            response.encoding or "utf-8",
+            encoding,
             errors="replace"
         )
 
@@ -416,7 +428,6 @@ def visit_page(session, url):
             }
 
         links = []
-
         current_host = urlparse(url).hostname
 
         for anchor in soup.find_all("a", href=True):
@@ -424,11 +435,10 @@ def visit_page(session, url):
                 urljoin(url, anchor["href"])
             )
 
-            if target and urlparse(target).hostname == current_host:
-                links.append(target)
-            )
-
-            if target:
+            if (
+                target
+                and urlparse(target).hostname == current_host
+            ):
                 links.append(target)
 
         return {
@@ -491,10 +501,8 @@ def save_page(db, url, category, result, source):
     ))
 
 
-def update_queue(db, page_id, status, attempts, redirect=None):
-    now = datetime.now(timezone.utc).isoformat()
-
-    if status == "unavailable" and attempts < 5:
+def update_queue(db, page_id, status, attempts):
+    if status == "unavailable" and attempts < 4:
         db.execute("""
             UPDATE crawl_queue
             SET status = 'retry',
@@ -504,18 +512,21 @@ def update_queue(db, page_id, status, attempts, redirect=None):
         """, (attempts + 1, page_id))
 
     else:
+        final_status = (
+            "done"
+            if status in (
+                "active", "excluded", "too_large", "redirect"
+            )
+            else "failed"
+        )
+
         db.execute("""
             UPDATE crawl_queue
             SET status = ?,
                 attempts = ?,
                 next_attempt_at = NULL
             WHERE id = ?
-        """, (
-            "done" if status in ("active", "excluded", "too_large")
-            else "failed",
-            attempts + 1,
-            page_id
-        ))
+        """, (final_status, attempts + 1, page_id))
 
     db.commit()
 
@@ -550,73 +561,76 @@ def main():
 
     session = tor_session()
 
-    # Explore the queue
-    while time.monotonic() - start < MAX_RUNTIME:
-        item = get_next_page(db)
+    try:
+        while time.monotonic() - start < MAX_RUNTIME:
+            item = get_next_page(db)
 
-        if not item:
-            print("[DarkEye] Queue empty.")
-            break
+            if not item:
+                print("[DarkEye] Queue empty.")
+                break
 
-        page_id, url, category, depth, attempts = item
+            page_id, url, category, depth, attempts = item
 
-        print(f"[DarkEye] Visiting {url}")
+            print(f"[DarkEye] Visiting {url}")
 
-        result = visit_page(session, url)
+            result = visit_page(session, url)
+            status = result["status"]
 
-        if result["status"] == "redirect":
-            add_to_queue(
+            if status == "redirect":
+                add_to_queue(
+                    db,
+                    result["redirect"],
+                    category,
+                    depth,
+                    url
+                )
+
+            elif status == "active":
+                save_page(
+                    db,
+                    url,
+                    category,
+                    result,
+                    SOURCE_NAME
+                )
+
+                if depth < MAX_DEPTH:
+                    for link in result["links"]:
+                        add_to_queue(
+                            db,
+                            link,
+                            category,
+                            depth + 1,
+                            url
+                        )
+
+                print(
+                    f"[DarkEye] Indexed: {result['title']}"
+                )
+
+            elif status in (
+                "unavailable", "excluded", "too_large"
+            ):
+                save_page(
+                    db,
+                    url,
+                    category,
+                    result,
+                    SOURCE_NAME
+                )
+
+            update_queue(
                 db,
-                result["redirect"],
-                category,
-                depth,
-                url
+                page_id,
+                status,
+                attempts
             )
 
-        elif result["status"] == "active":
-            save_page(
-                db,
-                url,
-                category,
-                result,
-                SOURCE_NAME
-            )
+            time.sleep(REQUEST_DELAY)
 
-            if depth < MAX_DEPTH:
-                for link in result["links"]:
-                    add_to_queue(
-                        db,
-                        link,
-                        category,
-                        depth + 1,
-                        url
-                    )
-
-            print(
-                f"[DarkEye] Indexed: {result['title']}"
-            )
-
-        elif result["status"] in ("unavailable", "excluded", "too_large"):
-            save_page(
-                db,
-                url,
-                category,
-                result,
-                SOURCE_NAME
-            )
-
-        update_queue(
-            db,
-            page_id,
-            result["status"],
-            attempts
-        )
-
-        db.commit()
-        time.sleep(REQUEST_DELAY)
-
-    session.close()
-    db.close()
+    finally:
+        session.close()
+        db.close()
 
     print("[DarkEye] Daily crawl finished.")
 
