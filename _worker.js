@@ -1,4 +1,5 @@
 import home from "./home.js";
+import search from "./search.js";
 
 function errorPage(status, title, message) {
   return new Response(
@@ -64,6 +65,11 @@ export default {
       // HOME
       if (pathname === "/") {
         return await home(request, env, ctx);
+      }
+
+      // SEARCH
+      if (pathname === "/search") {
+        return await search(request, env);
       }
 
       // 404
