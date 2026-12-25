@@ -1,7 +1,7 @@
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urljoin, urlparse, urldefrag
 
 import requests
@@ -23,6 +23,9 @@ MAX_DEPTH = 2
 MAX_PAGE_SIZE = 1_000_000
 REQUEST_TIMEOUT = 30
 REQUEST_DELAY = 2
+
+# Alternate between new URLs and scheduled revisits.
+PREFER_REVISIT = True
 
 ONION_PATTERN = re.compile(
     r"^[a-z2-7]{56}\.onion$",
@@ -81,8 +84,23 @@ def create_tables(db):
             http_status INTEGER,
             response_time_ms INTEGER,
             first_seen_at TEXT NOT NULL,
-            last_checked_at TEXT NOT NULL
+            last_checked_at TEXT NOT NULL,
+            next_check_at TEXT
         )
+    """)
+
+    # Migrate databases created before scheduled revisits existed.
+    columns = db.execute("PRAGMA table_info(pages)").fetchall()
+    column_names = {column[1] for column in columns}
+
+    if "next_check_at" not in column_names:
+        db.execute("ALTER TABLE pages ADD COLUMN next_check_at TEXT")
+
+    # Existing indexed pages become eligible for their first revisit.
+    db.execute("""
+        UPDATE pages
+        SET next_check_at = last_checked_at
+        WHERE next_check_at IS NULL
     """)
 
     db.execute("""
@@ -259,9 +277,11 @@ def add_to_queue(db, url, category, depth=0, source=None):
 
 
 def get_next_page(db):
+    global PREFER_REVISIT
+
     now = datetime.now(timezone.utc).isoformat()
 
-    result = db.execute("""
+    queued = db.execute("""
         SELECT id, url, category, depth, attempts
         FROM crawl_queue
         WHERE status IN ('pending', 'retry')
@@ -272,9 +292,33 @@ def get_next_page(db):
           )
         ORDER BY id ASC
         LIMIT 1
-    """, (now,))
+    """, (now,)).fetchone()
 
-    return result.fetchone()
+    revisit = db.execute("""
+        SELECT id, url, category
+        FROM pages
+        WHERE status IN ('active', 'unavailable', 'redirect')
+          AND next_check_at IS NOT NULL
+          AND datetime(next_check_at) <= datetime(?)
+        ORDER BY datetime(next_check_at) ASC
+        LIMIT 1
+    """, (now,)).fetchone()
+
+    if queued and revisit:
+        if PREFER_REVISIT:
+            PREFER_REVISIT = False
+            return (revisit[0], revisit[1], revisit[2], 0, 0, True)
+
+        PREFER_REVISIT = True
+        return (*queued, False)
+
+    if revisit:
+        return (revisit[0], revisit[1], revisit[2], 0, 0, True)
+
+    if queued:
+        return (*queued, False)
+
+    return None
 
 
 # --------------------------------------------------
@@ -463,28 +507,53 @@ def visit_page(session, url):
 # SAVE RESULTS
 # --------------------------------------------------
 
-def save_page(db, url, category, result, source):
-    now = datetime.now(timezone.utc).isoformat()
+def save_page(db, url, category, result, source, is_revisit=False):
+    now = datetime.now(timezone.utc)
     host = urlparse(url).hostname
+
+    if result["status"] == "active":
+        next_check = now + timedelta(days=3)
+    elif is_revisit:
+        next_check = now + timedelta(days=1)
+    else:
+        next_check = None
+
+    next_check_at = (
+        next_check.isoformat()
+        if next_check else None
+    )
 
     db.execute("""
         INSERT INTO pages (
             url, onion_host, source, category,
             title, description, body_text,
             status, http_status, response_time_ms,
-            first_seen_at, last_checked_at
+            first_seen_at, last_checked_at, next_check_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
         ON CONFLICT(url) DO UPDATE SET
             category = excluded.category,
-            title = excluded.title,
-            description = excluded.description,
-            body_text = excluded.body_text,
+            title = CASE
+                WHEN excluded.status = 'unavailable'
+                THEN pages.title
+                ELSE excluded.title
+            END,
+            description = CASE
+                WHEN excluded.status = 'unavailable'
+                THEN pages.description
+                ELSE excluded.description
+            END,
+            body_text = CASE
+                WHEN excluded.status = 'unavailable'
+                THEN pages.body_text
+                ELSE excluded.body_text
+            END,
             status = excluded.status,
             http_status = excluded.http_status,
             response_time_ms = excluded.response_time_ms,
-            last_checked_at = excluded.last_checked_at
+            last_checked_at = excluded.last_checked_at,
+            next_check_at = excluded.next_check_at
     """, (
         url,
         host,
@@ -496,8 +565,9 @@ def save_page(db, url, category, result, source):
         result["status"],
         result.get("http_status"),
         result.get("elapsed"),
-        now,
-        now
+        now.isoformat(),
+        now.isoformat(),
+        next_check_at
     ))
 
 
@@ -569,14 +639,24 @@ def main():
                 print("[DarkEye] Queue empty.")
                 break
 
-            page_id, url, category, depth, attempts = item
+            page_id, url, category, depth, attempts, is_revisit = item
 
-            print(f"[DarkEye] Visiting {url}")
+            print(
+                f"[DarkEye] Revisiting {url}"
+                if is_revisit
+                else f"[DarkEye] Visiting {url}"
+            )
 
             result = visit_page(session, url)
             status = result["status"]
 
             if status == "redirect":
+                if is_revisit:
+                    save_page(
+                        db, url, category, result,
+                        SOURCE_NAME, is_revisit=True
+                    )
+
                 add_to_queue(
                     db,
                     result["redirect"],
@@ -591,7 +671,8 @@ def main():
                     url,
                     category,
                     result,
-                    SOURCE_NAME
+                    SOURCE_NAME,
+                    is_revisit=is_revisit
                 )
 
                 if depth < MAX_DEPTH:
@@ -616,15 +697,17 @@ def main():
                     url,
                     category,
                     result,
-                    SOURCE_NAME
+                    SOURCE_NAME,
+                    is_revisit=is_revisit
                 )
 
-            update_queue(
-                db,
-                page_id,
-                status,
-                attempts
-            )
+            if not is_revisit:
+                update_queue(
+                    db,
+                    page_id,
+                    status,
+                    attempts
+                )
 
             time.sleep(REQUEST_DELAY)
 
