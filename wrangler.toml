@@ -1,0 +1,6 @@
+name = "cfrmcampus"
+main = "_worker.js"
+compatibility_date = "2026-12-25"
+
+[vars]
+TURSO_DATABASE_URL = "libsql://darkeye-index-srhgw.aws-eu-central-1.turso.io"
